@@ -1,0 +1,15 @@
+node_modules/
+public/
+wheels/
+__pycache__/
+.ruff_cache/
+temp/
+tests/reference.npy
+kernels/backend/cpu/wasm.ts
+kernels/backend/cpu/kernels/kernels.wasm
+kernels/backend/cpu/kernels/generated.ts
+upstream/
+models/*.f32
+.build/
+data/brain.h5
+data/brain.h5.part

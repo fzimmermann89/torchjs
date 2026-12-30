@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MR2 · Python lab</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      background: #f4f6f7;
+      color: #152935;
+      font: 15px system-ui;
+    }
+    header,
+    nav,
+    section h2 {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+    header {
+      background: #102833;
+      color: white;
+      padding: 18px 4vw;
+    }
+    strong {
+      font-size: 21px;
+      letter-spacing: -0.7px;
+    }
+    #status {
+      margin-left: auto;
+      color: #98e3cf;
+      font: 13px monospace;
+    }
+    nav {
+      padding: 20px 4vw;
+    }
+    button,
+    select {
+      font: inherit;
+      border: 1px solid #becbd0;
+      background: white;
+      color: inherit;
+      padding: 8px 14px;
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    #run {
+      background: #006b5c;
+      color: white;
+      border-color: #006b5c;
+      margin-left: auto;
+    }
+    button:disabled {
+      opacity: 0.55;
+      cursor: wait;
+    }
+    main {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+      margin: 0 4vw;
+    }
+    section {
+      min-width: 0;
+      background: white;
+      border: 1px solid #d5dfe2;
+      border-radius: 9px;
+      overflow: auto;
+    }
+    h2 {
+      font-size: 14px;
+      padding: 13px 18px;
+      margin: 0;
+      border-bottom: 1px solid #dde4e7;
+    }
+    textarea,
+    pre {
+      font:
+        14px/1.6 ui-monospace,
+        monospace;
+      padding: 16px;
+      margin: 0;
+      border: 0;
+      width: 100%;
+      tab-size: 4;
+    }
+    textarea {
+      display: block;
+      height: 65vh;
+      background: #142e3b;
+      color: #eff8fc;
+      resize: vertical;
+      white-space: pre;
+    }
+    pre {
+      white-space: pre-wrap;
+      overflow-wrap: anywhere;
+    }
+    img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+    footer {
+      padding: 16px 4vw;
+      color: #46616b;
+      font-size: 13px;
+    }
+    @media (max-width: 850px) {
+      main {
+        grid-template-columns: 1fr;
+      }
+      textarea {
+        height: 45vh;
+      }
+      nav {
+        gap: 7px;
+      }
+    }
+  </style>
+  <header>
+    <strong>MR2</strong> Python lab
+    <span id="status" role="status">Starting Python…</span>
+  </header>
+  <nav>
+    <select id="examples" aria-label="Example script">
+      <option value="brain">Brain · ISMRMRD</option>
+      <option value="demo">Fourier sampling</option>
+      <option value="iterative">Walsh and SENSE</option>
+      <option value="radial">Radial NUFFT</option>
+      <option value="sense">CG-SENSE</option>
+      <option value="fit">Fit T2 with Adam</option>
+      <option value="decay">T2 decay</option>
+      <option value="check_modl">Torch · MoDL denoiser</option>
+      <option value="webgpu_sense">WebGPU · Iterative SENSE</option>
+      <option value="check_webgpu">WebGPU · CUDA alias</option>
+      <option value="audit">Import coverage</option>
+    </select>
+    <button id="open">Open .py</button
+    ><input id="file" type="file" accept=".py" hidden />
+    <button id="add" disabled>Add data</button
+    ><input id="data" type="file" multiple hidden />
+    <button id="restart">Restart Python</button>
+    <button id="run" disabled>▶ Run</button>
+  </nav>
+  <main>
+    <section>
+      <h2>Python</h2>
+      <textarea
+        id="code"
+        spellcheck="false"
+        aria-label="Python script"
+      ></textarea>
+    </section>
+    <section>
+      <h2>Output</h2>
+      <pre id="log" aria-live="polite"></pre>
+      <div id="plots"></div>
+    </section>
+  </main>
+  <footer>
+    Ctrl / ⌘ + Enter to run · Variables persist until restart · Experimental
+    PyTorch for Wasm · Only run scripts you trust ·
+    <a href="brain-source.md">Brain data credit</a>
+  </footer>
+  <script type="module" src="lab.js"></script>
+</html>

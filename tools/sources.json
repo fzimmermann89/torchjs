@@ -1,0 +1,10 @@
+{
+  "functorch/LICENSE": "bd018feef8825e88181c84eb7e3aa4eafb8f08a20d9fd6ef948569610c4a3e43",
+  "functorch/__init__.py": "340c06376d73abeb5c71a17e44eb6ff95585a0f75bef2f62b80b7a1f2e900ad7",
+  "functorch/compile/__init__.py": "7d99cd1b9e9504b7ca95732a5f9463ded3914182f2c5bca8034ac4a0406ddca3",
+  "torchvision/LICENSE": "6502f676851cfe25f8af75531dfb32375b7325b73c37e7b43741fa422893e71d",
+  "torchvision/transforms/_functional_pil.py": "a30262323eefa9351540515b1ff78f218ecff2ce3f6ed957b271948cc8c9a276",
+  "torchvision/transforms/_functional_tensor.py": "f4e08a3fd772d4952405eab28f94440a30b2d27e2715a830ffc87a4b67e3135f",
+  "torchvision/transforms/functional.py": "0b2fdf8e6764f4be0113acd95b58d3b14158c13fa2374ed93fbbe1f4b8730ded",
+  "torchvision/utils.py": "381d63fe118c8e800f6f5f03a10692cfcbd03ab9ea135791639a99bf5c297fb9"
+}

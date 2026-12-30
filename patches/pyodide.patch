@@ -1,0 +1,1134 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index a8b655d..94295dc 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -706,6 +706,22 @@ if(LINUX AND CPU_AARCH64)
+   add_link_options_if_supported("--stub-group-size=0x2000000")
+ endif()
+ 
++if(EMSCRIPTEN)
++  add_compile_definitions(PYTORCH_WASM_NO_THREADS=1)
++  if(NOT DEFINED ENV{PYTORCH_HOST_PROTOC} OR
++     NOT EXISTS "$ENV{PYTORCH_HOST_PROTOC}")
++    message(FATAL_ERROR
++      "PYTORCH_HOST_PROTOC must name a native protoc built from the pinned "
++      "third_party/protobuf submodule")
++  endif()
++  set(PROTOBUF_PROTOC_EXECUTABLE "$ENV{PYTORCH_HOST_PROTOC}"
++      CACHE FILEPATH "Host protoc for WebAssembly cross-compilation" FORCE)
++  set(CAFFE2_CUSTOM_PROTOC_EXECUTABLE "$ENV{PYTORCH_HOST_PROTOC}"
++      CACHE FILEPATH "Host protoc for WebAssembly cross-compilation" FORCE)
++  set(protobuf_BUILD_PROTOC_BINARIES OFF CACHE BOOL
++      "Do not link a target protoc during cross-compilation" FORCE)
++endif()
++
+ # Set INTERN_BUILD_MOBILE for all mobile builds. Components that are not
+ # applicable to mobile are disabled by this variable. Setting
+ # `BUILD_PYTORCH_MOBILE_WITH_HOST_TOOLCHAIN` environment variable can force it
+@@ -1274,7 +1290,7 @@ if(EMSCRIPTEN)
+   string(
+     APPEND
+     CMAKE_CXX_FLAGS
+-    " -Wno-implicit-function-declaration -DEMSCRIPTEN -s DISABLE_EXCEPTION_CATCHING=0"
++    " -Wno-implicit-function-declaration -DEMSCRIPTEN"
+   )
+ endif()
+ 
+diff --git a/aten/src/ATen/ParallelNative.cpp b/aten/src/ATen/ParallelNative.cpp
+index 805df08..3c81c74 100644
+--- a/aten/src/ATen/ParallelNative.cpp
++++ b/aten/src/ATen/ParallelNative.cpp
+@@ -213,6 +213,12 @@ void init_num_threads() {
+ }
+ 
+ void set_num_threads(int nthreads) {
++#if defined(PYTORCH_WASM_NO_THREADS)
++  TORCH_CHECK(
++      nthreads == 1,
++      "This PyTorch WebAssembly build is single-threaded; nthreads must be 1");
++  return;
++#else
+ #ifndef C10_MOBILE
+   TORCH_CHECK(nthreads > 0, "Expected positive number of threads");
+   int no_value = NOT_SET;
+@@ -236,9 +242,13 @@ void set_num_threads(int nthreads) {
+   TORCH_INTERNAL_ASSERT(pool, "Invalid thread pool!");
+   pool->set_thread_count(nthreads);
+ #endif // C10_MOBILE
++#endif // PYTORCH_WASM_NO_THREADS
+ }
+ 
+ int get_num_threads() {
++#if defined(PYTORCH_WASM_NO_THREADS)
++  return 1;
++#else
+   at::internal::lazy_init_num_threads();
+ #ifndef C10_MOBILE
+   // not initializing pool unnecessarily,
+@@ -257,6 +267,7 @@ int get_num_threads() {
+   TORCH_INTERNAL_ASSERT(pool, "Invalid thread pool!")
+   return in_parallel_region() ? 1 /* current thread */ : pool->get_thread_count();
+ #endif // C10_MOBILE
++#endif // PYTORCH_WASM_NO_THREADS
+ }
+ 
+ int get_thread_num() {
+@@ -264,6 +275,9 @@ int get_thread_num() {
+ }
+ 
+ bool in_parallel_region() {
++#if defined(PYTORCH_WASM_NO_THREADS)
++  return in_parallel_region_;
++#else
+ #ifndef C10_MOBILE
+   return in_parallel_region_ || (
+     num_intraop_threads.load() == CONSUMED &&
+@@ -273,9 +287,13 @@ bool in_parallel_region() {
+ #else
+   return in_parallel_region_;
+ #endif // C10_MOBILE
++#endif // PYTORCH_WASM_NO_THREADS
+ }
+ 
+ void intraop_launch(const std::function<void()>& func) {
++#if defined(PYTORCH_WASM_NO_THREADS)
++  func();
++#else
+ #ifndef C10_MOBILE
+   if (!in_parallel_region() && get_num_threads() > 1) {
+     _get_intraop_pool().run(func);
+@@ -288,10 +306,17 @@ void intraop_launch(const std::function<void()>& func) {
+   // Task parallelism is not currently supported.
+   func();
+ #endif // C10_MOBILE
++#endif // PYTORCH_WASM_NO_THREADS
+ }
+ 
+ c10::intrusive_ptr<c10::ivalue::Future> intraop_launch_future(
+     const std::function<void()>& func) {
++#if defined(PYTORCH_WASM_NO_THREADS)
++  auto future = c10::make_intrusive<c10::ivalue::Future>(c10::NoneType::get());
++  func();
++  future->markCompleted();
++  return future;
++#else
+ #ifndef C10_MOBILE
+   auto future = c10::make_intrusive<c10::ivalue::Future>(c10::NoneType::get());
+   if (!in_parallel_region() && get_num_threads() > 1) {
+@@ -314,6 +339,7 @@ c10::intrusive_ptr<c10::ivalue::Future> intraop_launch_future(
+   future->markCompleted();
+   return future;
+ #endif // C10_MOBILE
++#endif // PYTORCH_WASM_NO_THREADS
+ }
+ 
+ } // namespace at
+diff --git a/aten/src/ATen/ParallelThreadPoolNative.cpp b/aten/src/ATen/ParallelThreadPoolNative.cpp
+index 5af4dfc..a3e17b2 100644
+--- a/aten/src/ATen/ParallelThreadPoolNative.cpp
++++ b/aten/src/ATen/ParallelThreadPoolNative.cpp
+@@ -48,15 +48,25 @@ std::shared_ptr<TaskThreadPoolBase> create_c10_threadpool(
+ C10_REGISTER_CREATOR(ThreadPoolRegistry, C10, create_c10_threadpool)
+ 
+ void set_num_interop_threads(int nthreads) {
++#if defined(PYTORCH_WASM_NO_THREADS)
++  TORCH_CHECK(
++      nthreads == 1,
++      "This PyTorch WebAssembly build is single-threaded; nthreads must be 1");
++  return;
++#else
+   TORCH_CHECK(nthreads > 0, "Expected positive number of threads");
+ 
+   int no_value = NOT_SET;
+   TORCH_CHECK(num_interop_threads.compare_exchange_strong(no_value, nthreads),
+       "Error: cannot set number of interop threads after parallel work "
+       "has started or set_num_interop_threads called");
++#endif
+ }
+ 
+ size_t get_num_interop_threads() {
++#if defined(PYTORCH_WASM_NO_THREADS)
++  return 1;
++#else
+   at::internal::lazy_init_num_threads();
+   int nthreads = num_interop_threads.load();
+   if (nthreads > 0) {
+@@ -67,15 +77,20 @@ size_t get_num_interop_threads() {
+   } else {
+     return get_pool().size();
+   }
++#endif
+ }
+ 
+ namespace internal {
+ void launch_no_thread_state(std::function<void()> fn) {
++#if defined(PYTORCH_WASM_NO_THREADS)
++  fn();
++#else
+ #if AT_EXPERIMENTAL_SINGLE_THREAD_POOL
+   intraop_launch(std::move(fn));
+ #else
+   get_pool().run(std::move(fn));
+ #endif
++#endif
+ }
+ } // namespace internal
+ 
+diff --git a/aten/src/ATen/native/BatchLinearAlgebra.cpp b/aten/src/ATen/native/BatchLinearAlgebra.cpp
+index 29ca6e5..38e2531 100644
+--- a/aten/src/ATen/native/BatchLinearAlgebra.cpp
++++ b/aten/src/ATen/native/BatchLinearAlgebra.cpp
+@@ -120,6 +120,15 @@
+ #include <ATen/ops/zeros.h>
+ #endif
+ 
++// Pyodide's OpenBLAS uses f2c's ABI, where Fortran subroutines return int.
++// WebAssembly function types include the result type, so callers must declare
++// the otherwise ignored result consistently with the library.
++#if defined(__EMSCRIPTEN__)
++#define FORTRAN_SUBROUTINE_RETURN_TYPE int
++#else
++#define FORTRAN_SUBROUTINE_RETURN_TYPE void
++#endif
++
+ // First the required LAPACK implementations are registered here.
+ // A comment above the registered LAPACK routine suggest which batched
+ // linear algebra function uses that routine
+@@ -127,10 +136,10 @@
+ 
+ #ifndef _ARMPL_H  // ArmPL's `cblas.h` pulls in these prototypes.
+ // getrf
+-extern "C" void zgetrf_(int *m, int *n, std::complex<double> *a, int *lda, int *ipiv, int *info);
+-extern "C" void cgetrf_(int *m, int *n, std::complex<float> *a, int *lda, int *ipiv, int *info);
+-extern "C" void dgetrf_(int *m, int *n, double *a, int *lda, int *ipiv, int *info);
+-extern "C" void sgetrf_(int *m, int *n, float *a, int *lda, int *ipiv, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE zgetrf_(int *m, int *n, std::complex<double> *a, int *lda, int *ipiv, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE cgetrf_(int *m, int *n, std::complex<float> *a, int *lda, int *ipiv, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE dgetrf_(int *m, int *n, double *a, int *lda, int *ipiv, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE sgetrf_(int *m, int *n, float *a, int *lda, int *ipiv, int *info);
+ #endif
+ 
+ // potrs
+@@ -168,29 +177,29 @@ static inline void spotrs_(char *uplo, int *n, int *nrhs, float *a, int *lda, fl
+ #else
+ 
+ #ifndef _ARMPL_H  // ArmPL's `cblas.h` pulls in these prototypes.
+-extern "C" void zpotrs_(char *uplo, int *n, int *nrhs, std::complex<double> *a, int *lda, std::complex<double> *b, int *ldb, int *info);
+-extern "C" void cpotrs_(char *uplo, int *n, int *nrhs, std::complex<float> *a, int *lda, std::complex<float> *b, int *ldb, int *info);
+-extern "C" void dpotrs_(char *uplo, int *n, int *nrhs, double *a, int *lda, double *b, int *ldb, int *info);
+-extern "C" void spotrs_(char *uplo, int *n, int *nrhs, float *a, int *lda, float *b, int *ldb, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE zpotrs_(char *uplo, int *n, int *nrhs, std::complex<double> *a, int *lda, std::complex<double> *b, int *ldb, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE cpotrs_(char *uplo, int *n, int *nrhs, std::complex<float> *a, int *lda, std::complex<float> *b, int *ldb, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE dpotrs_(char *uplo, int *n, int *nrhs, double *a, int *lda, double *b, int *ldb, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE spotrs_(char *uplo, int *n, int *nrhs, float *a, int *lda, float *b, int *ldb, int *info);
+ #endif
+ 
+ #endif
+ 
+ #ifndef _ARMPL_H  // ArmPL's `cblas.h` pulls in these prototypes.
+ // potrf
+-extern "C" void zpotrf_(char *uplo, int *n, std::complex<double> *a, int *lda, int *info);
+-extern "C" void cpotrf_(char *uplo, int *n, std::complex<float> *a, int *lda, int *info);
+-extern "C" void dpotrf_(char *uplo, int *n, double *a, int *lda, int *info);
+-extern "C" void spotrf_(char *uplo, int *n, float *a, int *lda, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE zpotrf_(char *uplo, int *n, std::complex<double> *a, int *lda, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE cpotrf_(char *uplo, int *n, std::complex<float> *a, int *lda, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE dpotrf_(char *uplo, int *n, double *a, int *lda, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE spotrf_(char *uplo, int *n, float *a, int *lda, int *info);
+ 
+ // potri
+-extern "C" void zpotri_(char *uplo, int *n, std::complex<double> *a, int *lda, int *info);
+-extern "C" void cpotri_(char *uplo, int *n, std::complex<float> *a, int *lda, int *info);
+-extern "C" void dpotri_(char *uplo, int *n, double *a, int *lda, int *info);
+-extern "C" void spotri_(char *uplo, int *n, float *a, int *lda, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE zpotri_(char *uplo, int *n, std::complex<double> *a, int *lda, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE cpotri_(char *uplo, int *n, std::complex<float> *a, int *lda, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE dpotri_(char *uplo, int *n, double *a, int *lda, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE spotri_(char *uplo, int *n, float *a, int *lda, int *info);
+ 
+ // sytrf
+-extern "C" void dsytrf_(
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE dsytrf_(
+     char* uplo,
+     int* n,
+     double* a,
+@@ -199,7 +208,7 @@ extern "C" void dsytrf_(
+     double* work,
+     int* lwork,
+     int* info);
+-extern "C" void ssytrf_(
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE ssytrf_(
+     char* uplo,
+     int* n,
+     float* a,
+@@ -208,7 +217,7 @@ extern "C" void ssytrf_(
+     float* work,
+     int* lwork,
+     int* info);
+-extern "C" void zsytrf_(
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE zsytrf_(
+     char* uplo,
+     int* n,
+     std::complex<double>* a,
+@@ -217,7 +226,7 @@ extern "C" void zsytrf_(
+     std::complex<double>* work,
+     int* lwork,
+     int* info);
+-extern "C" void csytrf_(
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE csytrf_(
+     char* uplo,
+     int* n,
+     std::complex<float>* a,
+@@ -228,7 +237,7 @@ extern "C" void csytrf_(
+     int* info);
+ 
+ // hetrf
+-extern "C" void zhetrf_(
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE zhetrf_(
+     char* uplo,
+     int* n,
+     std::complex<double>* a,
+@@ -237,7 +246,7 @@ extern "C" void zhetrf_(
+     std::complex<double>* work,
+     int* lwork,
+     int* info);
+-extern "C" void chetrf_(
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE chetrf_(
+     char* uplo,
+     int* n,
+     std::complex<float>* a,
+@@ -248,7 +257,7 @@ extern "C" void chetrf_(
+     int* info);
+ 
+ // sytrs
+-extern "C" void dsytrs_(
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE dsytrs_(
+     char* uplo,
+     int* n,
+     int* nrhs,
+@@ -258,7 +267,7 @@ extern "C" void dsytrs_(
+     double* b,
+     int* ldb,
+     int* info);
+-extern "C" void ssytrs_(
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE ssytrs_(
+     char* uplo,
+     int* n,
+     int* nrhs,
+@@ -268,7 +277,7 @@ extern "C" void ssytrs_(
+     float* b,
+     int* ldb,
+     int* info);
+-extern "C" void zsytrs_(
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE zsytrs_(
+     char* uplo,
+     int* n,
+     int* nrhs,
+@@ -278,7 +287,7 @@ extern "C" void zsytrs_(
+     std::complex<double>* b,
+     int* ldb,
+     int* info);
+-extern "C" void csytrs_(
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE csytrs_(
+     char* uplo,
+     int* n,
+     int* nrhs,
+@@ -290,7 +299,7 @@ extern "C" void csytrs_(
+     int* info);
+ 
+ // hetrs
+-extern "C" void zhetrs_(
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE zhetrs_(
+     char* uplo,
+     int* n,
+     int* nrhs,
+@@ -300,7 +309,7 @@ extern "C" void zhetrs_(
+     std::complex<double>* b,
+     int* ldb,
+     int* info);
+-extern "C" void chetrs_(
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE chetrs_(
+     char* uplo,
+     int* n,
+     int* nrhs,
+@@ -312,16 +321,16 @@ extern "C" void chetrs_(
+     int* info);
+ 
+ // geqrf
+-extern "C" void zgeqrf_(int *m, int *n, std::complex<double> *a, int *lda, std::complex<double> *tau, std::complex<double> *work, int *lwork, int *info);
+-extern "C" void cgeqrf_(int *m, int *n, std::complex<float> *a, int *lda, std::complex<float> *tau, std::complex<float> *work, int *lwork, int *info);
+-extern "C" void dgeqrf_(int *m, int *n, double *a, int *lda, double *tau, double *work, int *lwork, int *info);
+-extern "C" void sgeqrf_(int *m, int *n, float *a, int *lda, float *tau, float *work, int *lwork, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE zgeqrf_(int *m, int *n, std::complex<double> *a, int *lda, std::complex<double> *tau, std::complex<double> *work, int *lwork, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE cgeqrf_(int *m, int *n, std::complex<float> *a, int *lda, std::complex<float> *tau, std::complex<float> *work, int *lwork, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE dgeqrf_(int *m, int *n, double *a, int *lda, double *tau, double *work, int *lwork, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE sgeqrf_(int *m, int *n, float *a, int *lda, float *tau, float *work, int *lwork, int *info);
+ 
+ // orgqr
+-extern "C" void zungqr_(int *m, int *n, int *k, std::complex<double> *a, int *lda, std::complex<double> *tau, std::complex<double> *work, int *lwork, int *info);
+-extern "C" void cungqr_(int *m, int *n, int *k, std::complex<float> *a, int *lda, std::complex<float> *tau, std::complex<float> *work, int *lwork, int *info);
+-extern "C" void dorgqr_(int *m, int *n, int *k, double *a, int *lda, double *tau, double *work, int *lwork, int *info);
+-extern "C" void sorgqr_(int *m, int *n, int *k, float *a, int *lda, float *tau, float *work, int *lwork, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE zungqr_(int *m, int *n, int *k, std::complex<double> *a, int *lda, std::complex<double> *tau, std::complex<double> *work, int *lwork, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE cungqr_(int *m, int *n, int *k, std::complex<float> *a, int *lda, std::complex<float> *tau, std::complex<float> *work, int *lwork, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE dorgqr_(int *m, int *n, int *k, double *a, int *lda, double *tau, double *work, int *lwork, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE sorgqr_(int *m, int *n, int *k, float *a, int *lda, float *tau, float *work, int *lwork, int *info);
+ #endif
+ 
+ // ormqr
+@@ -354,23 +363,23 @@ static inline void sormqr_(char *side, char *trans, int *m, int *n, int *k, floa
+ }
+ #else
+ #ifndef _ARMPL_H  // ArmPL's `cblas.h` pulls in these prototypes.
+-extern "C" void zunmqr_(char *side, char *trans, int *m, int *n, int *k, std::complex<double> *a, int *lda, std::complex<double> *tau, std::complex<double> *c, int *ldc, std::complex<double> *work, int *lwork, int *info);
+-extern "C" void cunmqr_(char *side, char *trans, int *m, int *n, int *k, std::complex<float> *a, int *lda, std::complex<float> *tau, std::complex<float> *c, int *ldc, std::complex<float> *work, int *lwork, int *info);
+-extern "C" void dormqr_(char *side, char *trans, int *m, int *n, int *k, double *a, int *lda, double *tau, double *c, int *ldc, double *work, int *lwork, int *info);
+-extern "C" void sormqr_(char *side, char *trans, int *m, int *n, int *k, float *a, int *lda, float *tau, float *c, int *ldc, float *work, int *lwork, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE zunmqr_(char *side, char *trans, int *m, int *n, int *k, std::complex<double> *a, int *lda, std::complex<double> *tau, std::complex<double> *c, int *ldc, std::complex<double> *work, int *lwork, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE cunmqr_(char *side, char *trans, int *m, int *n, int *k, std::complex<float> *a, int *lda, std::complex<float> *tau, std::complex<float> *c, int *ldc, std::complex<float> *work, int *lwork, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE dormqr_(char *side, char *trans, int *m, int *n, int *k, double *a, int *lda, double *tau, double *c, int *ldc, double *work, int *lwork, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE sormqr_(char *side, char *trans, int *m, int *n, int *k, float *a, int *lda, float *tau, float *c, int *ldc, float *work, int *lwork, int *info);
+ #endif
+ #endif
+ #ifndef _ARMPL_H  // ArmPL's `cblas.h` pulls in these prototypes.
+ // syevd
+-extern "C" void zheevd_(char *jobz, char *uplo, int *n, std::complex<double> *a, int *lda, double *w, std::complex<double> *work, int *lwork, double *rwork, int *lrwork, int *iwork, int *liwork, int *info);
+-extern "C" void cheevd_(char *jobz, char *uplo, int *n, std::complex<float> *a, int *lda, float *w, std::complex<float> *work, int *lwork, float *rwork, int *lrwork, int *iwork, int *liwork, int *info);
+-extern "C" void dsyevd_(char *jobz, char *uplo, int *n, double *a, int *lda, double *w, double *work, int *lwork, int *iwork, int *liwork, int *info);
+-extern "C" void ssyevd_(char *jobz, char *uplo, int *n, float *a, int *lda, float *w, float *work, int *lwork, int *iwork, int *liwork, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE zheevd_(char *jobz, char *uplo, int *n, std::complex<double> *a, int *lda, double *w, std::complex<double> *work, int *lwork, double *rwork, int *lrwork, int *iwork, int *liwork, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE cheevd_(char *jobz, char *uplo, int *n, std::complex<float> *a, int *lda, float *w, std::complex<float> *work, int *lwork, float *rwork, int *lrwork, int *iwork, int *liwork, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE dsyevd_(char *jobz, char *uplo, int *n, double *a, int *lda, double *w, double *work, int *lwork, int *iwork, int *liwork, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE ssyevd_(char *jobz, char *uplo, int *n, float *a, int *lda, float *w, float *work, int *lwork, int *iwork, int *liwork, int *info);
+ 
+ // geev
+-extern "C" void dgeev_(char *jobvl, char *jobvr, int *n, double *a, int *lda, double *wr, double *wi, double* vl, int *ldvl, double *vr, int *ldvr, double *work, int *lwork, int *info);
+-extern "C" void sgeev_(char *jobvl, char *jobvr, int *n, float *a, int *lda, float *wr, float *wi, float* vl, int *ldvl, float *vr, int *ldvr, float *work, int *lwork, int *info);
+-extern "C" void cgeev_(char *jobvl, char *jobvr, int *n,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE dgeev_(char *jobvl, char *jobvr, int *n, double *a, int *lda, double *wr, double *wi, double* vl, int *ldvl, double *vr, int *ldvr, double *work, int *lwork, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE sgeev_(char *jobvl, char *jobvr, int *n, float *a, int *lda, float *wr, float *wi, float* vl, int *ldvl, float *vr, int *ldvr, float *work, int *lwork, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE cgeev_(char *jobvl, char *jobvr, int *n,
+              std::complex<float> *a, int *lda,
+              std::complex<float> *w,
+              std::complex<float> *vl, int *ldvl,
+@@ -378,7 +387,7 @@ extern "C" void cgeev_(char *jobvl, char *jobvr, int *n,
+              std::complex<float> *work, int *lwork,
+              float *rwork,
+              int *info);
+-extern "C" void zgeev_(char *jobvl, char *jobvr, int *n,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE zgeev_(char *jobvl, char *jobvr, int *n,
+              std::complex<double> *a, int *lda,
+              std::complex<double> *w,
+              std::complex<double> *vl, int *ldvl,
+@@ -388,89 +397,89 @@ extern "C" void zgeev_(char *jobvl, char *jobvr, int *n,
+              int *info);
+ 
+ // gesdd
+-extern "C" void zgesdd_(char *jobz, int *m, int *n, std::complex<double> *a, int *lda,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE zgesdd_(char *jobz, int *m, int *n, std::complex<double> *a, int *lda,
+                         double *s, std::complex<double> *u, int *ldu, std::complex<double> *vt, int *ldvt, std::complex<double> *work, int *lwork, double *rwork, int *iwork, int *info);
+-extern "C" void cgesdd_(char *jobz, int *m, int *n, std::complex<float> *a, int *lda,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE cgesdd_(char *jobz, int *m, int *n, std::complex<float> *a, int *lda,
+                         float *s, std::complex<float> *u, int *ldu, std::complex<float> *vt, int *ldvt, std::complex<float> *work, int *lwork, float *rwork, int *iwork, int *info);
+-extern "C" void dgesdd_(char *jobz, int *m, int *n, double *a, int *lda,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE dgesdd_(char *jobz, int *m, int *n, double *a, int *lda,
+                         double *s, double *u, int *ldu, double *vt, int *ldvt, double *work, int *lwork, int *iwork, int *info);
+-extern "C" void sgesdd_(char *jobz, int *m, int *n, float *a, int *lda,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE sgesdd_(char *jobz, int *m, int *n, float *a, int *lda,
+                         float *s, float *u, int *ldu, float *vt, int *ldvt, float *work, int *lwork, int *iwork, int *info);
+ 
+ // getrs
+-extern "C" void zgetrs_(char *trans, int *n, int *nrhs, std::complex<double> *a, int *lda, int *ipiv, std::complex<double> *b, int *ldb, int *info);
+-extern "C" void cgetrs_(char *trans, int *n, int *nrhs, std::complex<float> *a, int *lda, int *ipiv, std::complex<float> *b, int *ldb, int *info);
+-extern "C" void dgetrs_(char *trans, int *n, int *nrhs, double *a, int *lda, int *ipiv, double *b, int *ldb, int *info);
+-extern "C" void sgetrs_(char *trans, int *n, int *nrhs, float *a, int *lda, int *ipiv, float *b, int *ldb, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE zgetrs_(char *trans, int *n, int *nrhs, std::complex<double> *a, int *lda, int *ipiv, std::complex<double> *b, int *ldb, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE cgetrs_(char *trans, int *n, int *nrhs, std::complex<float> *a, int *lda, int *ipiv, std::complex<float> *b, int *ldb, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE dgetrs_(char *trans, int *n, int *nrhs, double *a, int *lda, int *ipiv, double *b, int *ldb, int *info);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE sgetrs_(char *trans, int *n, int *nrhs, float *a, int *lda, int *ipiv, float *b, int *ldb, int *info);
+ 
+ // gels
+-extern "C" void zgels_(char *trans, int *m, int *n, int *nrhs,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE zgels_(char *trans, int *m, int *n, int *nrhs,
+     std::complex<double> *a, int *lda, std::complex<double> *b, int *ldb,
+     std::complex<double> *work, int *lwork, int *info);
+-extern "C" void cgels_(char *trans, int *m, int *n, int *nrhs,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE cgels_(char *trans, int *m, int *n, int *nrhs,
+     std::complex<float> *a, int *lda, std::complex<float> *b, int *ldb,
+     std::complex<float> *work, int *lwork, int *info);
+-extern "C" void dgels_(char *trans, int *m, int *n, int *nrhs,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE dgels_(char *trans, int *m, int *n, int *nrhs,
+     double *a, int *lda, double *b, int *ldb,
+     double *work, int *lwork, int *info);
+-extern "C" void sgels_(char *trans, int *m, int *n, int *nrhs,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE sgels_(char *trans, int *m, int *n, int *nrhs,
+     float *a, int *lda, float *b, int *ldb,
+     float *work, int *lwork, int *info);
+ 
+ // gelsd
+-extern "C" void zgelsd_(int *m, int *n, int *nrhs,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE zgelsd_(int *m, int *n, int *nrhs,
+     std::complex<double> *a, int *lda, std::complex<double> *b, int *ldb,
+     double *s, double *rcond, int *rank,
+     std::complex<double> *work, int *lwork, double *rwork, int *iwork, int *info);
+-extern "C" void cgelsd_(int *m, int *n, int *nrhs,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE cgelsd_(int *m, int *n, int *nrhs,
+     std::complex<float> *a, int *lda, std::complex<float> *b, int *ldb,
+     float *s, float *rcond, int *rank,
+     std::complex<float> *work, int *lwork, float *rwork, int *iwork, int *info);
+-extern "C" void dgelsd_(int *m, int *n, int *nrhs,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE dgelsd_(int *m, int *n, int *nrhs,
+     double *a, int *lda, double *b, int *ldb,
+     double *s, double *rcond, int *rank,
+     double *work, int *lwork, int *iwork, int *info);
+-extern "C" void sgelsd_(int *m, int *n, int *nrhs,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE sgelsd_(int *m, int *n, int *nrhs,
+     float *a, int *lda, float *b, int *ldb,
+     float *s, float *rcond, int *rank,
+     float *work, int *lwork, int *iwork, int *info);
+ 
+ // gelsy
+-extern "C" void zgelsy_(int *m, int *n, int *nrhs,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE zgelsy_(int *m, int *n, int *nrhs,
+     std::complex<double> *a, int *lda, std::complex<double> *b, int *ldb,
+     int *jpvt, double *rcond, int *rank,
+     std::complex<double> *work, int *lwork,
+     double *rwork, int *info);
+-extern "C" void cgelsy_(int *m, int *n, int *nrhs,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE cgelsy_(int *m, int *n, int *nrhs,
+     std::complex<float> * a, int *lda, std::complex<float> *b, int *ldb,
+     int *jpvt, float *rcond, int *rank,
+     std::complex<float> *work, int *lwork,
+     float *rwork, int *info);
+-extern "C" void dgelsy_(int *m, int *n, int *nrhs,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE dgelsy_(int *m, int *n, int *nrhs,
+     double *a, int *lda, double *b, int *ldb,
+     int *jpvt, double *rcond, int *rank,
+     double *work, int *lwork, int *info);
+-extern "C" void sgelsy_(int *m, int *n, int *nrhs,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE sgelsy_(int *m, int *n, int *nrhs,
+     float *a, int *lda, float *b, int *ldb,
+     int *jpvt, float *rcond, int *rank,
+     float *work, int *lwork, int *info);
+ 
+ // gelss
+-extern "C" void zgelss_(int *m, int *n, int *nrhs,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE zgelss_(int *m, int *n, int *nrhs,
+     std::complex<double> *a, int *lda, std::complex<double> *b, int *ldb,
+     double *s, double *rcond, int *rank,
+     std::complex<double> *work, int *lwork,
+     double *rwork, int *info);
+-extern "C" void cgelss_(int *m, int *n, int *nrhs,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE cgelss_(int *m, int *n, int *nrhs,
+     std::complex<float> *a, int *lda, std::complex<float> *b, int *ldb,
+     float *s, float *rcond, int *rank,
+     std::complex<float> *work, int *lwork,
+     float *rwork, int *info);
+-extern "C" void dgelss_(int *m, int *n, int *nrhs,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE dgelss_(int *m, int *n, int *nrhs,
+     double *a, int *lda, double *b, int *ldb,
+     double *s, double *rcond, int *rank,
+     double *work, int *lwork, int *info);
+-extern "C" void sgelss_(int *m, int *n, int *nrhs,
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE sgelss_(int *m, int *n, int *nrhs,
+     float *a, int *lda, float *b, int *ldb,
+     float *s, float *rcond, int *rank,
+     float *work, int *lwork, int *info);
+@@ -480,13 +489,15 @@ extern "C" void sgelss_(int *m, int *n, int *nrhs,
+ #if AT_BUILD_WITH_BLAS()
+ // trsm
+ #ifndef _ARMPL_H  // ArmPL's `cblas.h` pulls in these prototypes.
+-extern "C" void ztrsm_(char *side, char *uplo, char *trans, char *diag, int *n, int *nrhs, std::complex<double> *alpha, std::complex<double> *a, int *lda, std::complex<double> *b, int *ldb);
+-extern "C" void ctrsm_(char *side, char *uplo, char *trans, char *diag, int *n, int *nrhs, std::complex<float> *alpha, std::complex<float> *a, int *lda, std::complex<float> *b, int *ldb);
+-extern "C" void dtrsm_(char *side, char *uplo, char *trans, char *diag, int *n, int *nrhs, double *alpha, double *a, int *lda, double *b, int *ldb);
+-extern "C" void strsm_(char *side, char *uplo, char *trans, char *diag, int *n, int *nrhs, float *alpha, float *a, int *lda, float *b, int *ldb);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE ztrsm_(char *side, char *uplo, char *trans, char *diag, int *n, int *nrhs, std::complex<double> *alpha, std::complex<double> *a, int *lda, std::complex<double> *b, int *ldb);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE ctrsm_(char *side, char *uplo, char *trans, char *diag, int *n, int *nrhs, std::complex<float> *alpha, std::complex<float> *a, int *lda, std::complex<float> *b, int *ldb);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE dtrsm_(char *side, char *uplo, char *trans, char *diag, int *n, int *nrhs, double *alpha, double *a, int *lda, double *b, int *ldb);
++extern "C" FORTRAN_SUBROUTINE_RETURN_TYPE strsm_(char *side, char *uplo, char *trans, char *diag, int *n, int *nrhs, float *alpha, float *a, int *lda, float *b, int *ldb);
+ #endif
+ #endif
+ 
++#undef FORTRAN_SUBROUTINE_RETURN_TYPE
++
+ namespace at::meta {
+ 
+ TORCH_META_FUNC(linalg_ldl_factor_ex)
+diff --git a/c10/core/SymInt.cpp b/c10/core/SymInt.cpp
+index 1078ae0..92a3a12 100644
+--- a/c10/core/SymInt.cpp
++++ b/c10/core/SymInt.cpp
+@@ -272,7 +272,7 @@ DEFINE_SYMINT_OP(uint32_t, SymInt)
+ DEFINE_SYMINT_OP(double, SymFloat)
+ DEFINE_SYMINT_OP(float, SymFloat) // just for completeness
+ 
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__EMSCRIPTEN__)
+ DEFINE_SYMINT_OP_INTONLY(size_t, SymInt) // needed for osx
+ DEFINE_SYMINT_OP(size_t, SymInt) // needed for osx
+ #endif
+diff --git a/c10/core/SymInt.h b/c10/core/SymInt.h
+index ad004a5..0ac43a6 100644
+--- a/c10/core/SymInt.h
++++ b/c10/core/SymInt.h
+@@ -493,7 +493,7 @@ DECLARE_SYMINT_OP(float, SymFloat) // just for completeness
+ 
+ // On OSX size_t is different than uint64_t so we have to
+ // define it separately
+-#if defined(__APPLE__)
++#if defined(__APPLE__) || defined(__EMSCRIPTEN__)
+ DECLARE_SYMINT_OP_INTONLY(size_t, SymInt)
+ DECLARE_SYMINT_OP(size_t, SymInt)
+ #endif
+diff --git a/c10/core/thread_pool.cpp b/c10/core/thread_pool.cpp
+index 7effe58..b7f1354 100644
+--- a/c10/core/thread_pool.cpp
++++ b/c10/core/thread_pool.cpp
+@@ -8,6 +8,9 @@
+ namespace c10 {
+ 
+ size_t TaskThreadPoolBase::defaultNumThreads() {
++#if defined(PYTORCH_WASM_NO_THREADS)
++  return 1;
++#else
+   size_t num_threads = 0;
+ #if !defined(__powerpc__) && !defined(__s390x__)
+   if (cpuinfo_initialize()) {
+@@ -28,6 +31,7 @@ size_t TaskThreadPoolBase::defaultNumThreads() {
+     num_threads = 1;
+   }
+   return num_threads;
++#endif
+ }
+ 
+ ThreadPool::ThreadPool(
+diff --git a/cmake/Dependencies.cmake b/cmake/Dependencies.cmake
+index 2baa187..93f43a2 100644
+--- a/cmake/Dependencies.cmake
++++ b/cmake/Dependencies.cmake
+@@ -877,6 +877,11 @@ if(BUILD_PYTHON)
+     # Observers are required in the python build
+     caffe2_update_option(USE_OBSERVERS ON)
+   else()
++    if(EMSCRIPTEN)
++      message(FATAL_ERROR
++        "Python target headers were not found for the Emscripten build. "
++        "Set PYODIDE_PYTHON_INCLUDE_DIR to Pyodide's python_include_dir.")
++    endif()
+     message(WARNING "Python dependencies not met. Not compiling with python. Suppress this warning with -DBUILD_PYTHON=OFF")
+     caffe2_update_option(BUILD_PYTHON OFF)
+   endif()
+@@ -1523,10 +1528,26 @@ if(NOT INTERN_BUILD_MOBILE)
+     caffe2_update_option(USE_MAGMA OFF)
+   endif()
+ 
+-  find_package(LAPACK)
++  if(EMSCRIPTEN AND DEFINED ENV{PYODIDE_LAPACK_LIBRARY})
++    if(NOT EXISTS "$ENV{PYODIDE_LAPACK_LIBRARY}")
++      message(FATAL_ERROR
++        "PYODIDE_LAPACK_LIBRARY does not exist: $ENV{PYODIDE_LAPACK_LIBRARY}")
++    endif()
++    set(LAPACK_FOUND TRUE)
++    set(LAPACK_LIBRARIES "$ENV{PYODIDE_LAPACK_LIBRARY}")
++    message(STATUS "Using Pyodide LAPACK: ${LAPACK_LIBRARIES}")
++  else()
++    find_package(LAPACK)
++  endif()
+   if(LAPACK_FOUND)
+     set(USE_LAPACK 1)
+-    list(APPEND Caffe2_PRIVATE_DEPENDENCY_LIBS ${LAPACK_LIBRARIES})
++    if(EMSCRIPTEN)
++      # Static torch_cpu targets only propagate libraries on their target link
++      # interface. Keep the LAPACK side module on the final torch._C link.
++      list(APPEND Caffe2_DEPENDENCY_LIBS ${LAPACK_LIBRARIES})
++    else()
++      list(APPEND Caffe2_PRIVATE_DEPENDENCY_LIBS ${LAPACK_LIBRARIES})
++    endif()
+   endif()
+ 
+   if(NOT USE_CUDA)
+diff --git a/cmake/PreBuildSteps.cmake b/cmake/PreBuildSteps.cmake
+index 5c5f324..362b36d 100644
+--- a/cmake/PreBuildSteps.cmake
++++ b/cmake/PreBuildSteps.cmake
+@@ -30,6 +30,9 @@ if(NOT DEFINED USE_SYSTEM_LIBS OR NOT USE_SYSTEM_LIBS)
+     )
+   endif()
+ 
++  if(EMSCRIPTEN)
++    list(FILTER _submodule_folders INCLUDE REGEX "/(FP16|FXdiv|benchmark|cpuinfo|flatbuffers|fmt|googletest|onnx|pocketfft|protobuf|psimd|pthreadpool|pybind11|sleef)$")
++  endif()
+   set(_all_missing TRUE)
+   foreach(_dir IN LISTS _submodule_folders)
+     if(EXISTS "${_dir}" AND IS_DIRECTORY "${_dir}")
+@@ -79,7 +82,7 @@ if(NOT DEFINED USE_SYSTEM_LIBS OR NOT USE_SYSTEM_LIBS)
+     endif()
+   endforeach()
+   # Extra check for fbgemm's nested dependency
+-  if(NOT EXISTS "${PROJECT_SOURCE_DIR}/third_party/fbgemm/external/asmjit/CMakeLists.txt")
++  if(NOT EMSCRIPTEN AND NOT EXISTS "${PROJECT_SOURCE_DIR}/third_party/fbgemm/external/asmjit/CMakeLists.txt")
+     message(FATAL_ERROR
+       "third_party/fbgemm/external/asmjit appears incomplete.\n"
+       "Please run: git submodule update --init --recursive"
+diff --git a/setup.py b/setup.py
+index bcadb7a..14d9fa3 100644
+--- a/setup.py
++++ b/setup.py
+@@ -1169,13 +1169,25 @@ def main() -> None:
+     ) = configure_extension_build()
+     install_requires += extra_install_requires
+ 
++    torch_c_extension = f"_C{sysconfig.get_config_var('EXT_SUFFIX')}"
++    if os.getenv("PYODIDE_PYTHON_INCLUDE_DIR"):
++        # FindPython cannot infer the target SOABI while cross-compiling, so
++        # Python_add_library(... WITH_SOABI) emits the generic _C.so name.
++        # Pyodide's extension loader accepts that generic suffix.
++        torch_c_extension = "_C.so"
++        extension_path = TORCH_DIR / torch_c_extension
++        if RUN_BUILD_DEPS and not extension_path.is_file():
++            raise RuntimeError(
++                f"CMake did not install the Pyodide extension: {extension_path}"
++            )
++
+     torch_package_data = [
+         "py.typed",
+         # torch._C is built by CMake (torch/CMakeLists.txt) and installed into
+-        # torch/.  Match this interpreter's exact extension suffix, not a glob:
++        # torch/. Match its exact output name, not a glob:
+         # build_all.sh reuses one build/ dir across Python versions, so a glob
+         # would also pick up other ABIs' _C modules left behind in the tree.
+-        f"_C{sysconfig.get_config_var('EXT_SUFFIX')}",
++        torch_c_extension,
+         "bin/*",
+         "bin/**/*",
+         "test/*",
+diff --git a/tools/generate_torch_version.py b/tools/generate_torch_version.py
+index cf4e029..55d8f7a 100644
+--- a/tools/generate_torch_version.py
++++ b/tools/generate_torch_version.py
+@@ -149,18 +149,22 @@ if __name__ == "__main__":
+     else:
+         version = tagged_version
+ 
+-    with open(version_path, "w") as f:
+-        f.write("from typing import Optional\n\n")
+-        f.write(
+-            "__all__ = ['__version__', 'debug', 'cuda', 'git_version', 'hip', 'rocm', 'xpu']\n"
++    # NB: The debug value is not 100% accurate, because you could have built
++    # the library code with DEBUG, but csrc without DEBUG.
++    version_contents = "\n".join(
++        (
++            "from typing import Optional",
++            "",
++            "__all__ = ['__version__', 'debug', 'cuda', 'git_version', 'hip', 'rocm', 'xpu']",
++            f"__version__ = '{version}'",
++            f"debug = {repr(bool(args.is_debug))}",
++            f"cuda: Optional[str] = {repr(args.cuda_version)}",
++            f"git_version = {repr(sha)}",
++            f"hip: Optional[str] = {repr(args.hip_version)}",
++            f"rocm: Optional[str] = {repr(args.rocm_version)}",
++            f"xpu: Optional[str] = {repr(args.xpu_version)}",
++            "",
+         )
+-        f.write(f"__version__ = '{version}'\n")
+-        # NB: This is not 100% accurate, because you could have built the
+-        # library code with DEBUG, but csrc without DEBUG (in which case
+-        # this would claim to be a release build when it's not.)
+-        f.write(f"debug = {repr(bool(args.is_debug))}\n")
+-        f.write(f"cuda: Optional[str] = {repr(args.cuda_version)}\n")
+-        f.write(f"git_version = {repr(sha)}\n")
+-        f.write(f"hip: Optional[str] = {repr(args.hip_version)}\n")
+-        f.write(f"rocm: Optional[str] = {repr(args.rocm_version)}\n")
+-        f.write(f"xpu: Optional[str] = {repr(args.xpu_version)}\n")
++    )
++    if not version_path.is_file() or version_path.read_text() != version_contents:
++        version_path.write_text(version_contents)
+diff --git a/tools/setup_helpers/cmake.py b/tools/setup_helpers/cmake.py
+index da48473..a050fdf 100644
+--- a/tools/setup_helpers/cmake.py
++++ b/tools/setup_helpers/cmake.py
+@@ -287,13 +287,47 @@ class CMake:
+             "BUILD_TEST": build_test,
+         }
+ 
++        # EnvVarForwarding.cmake runs after the top-level project() command,
++        # but these hooks must be defined before that command starts toolchain
++        # and language initialization. Keep other CMAKE_* forwarding in CMake.
++        for project_hook in (
++            "CMAKE_PROJECT_INCLUDE_BEFORE",
++            "CMAKE_PROJECT_INCLUDE",
++        ):
++            if project_hook_value := my_env.get(project_hook):
++                build_options[project_hook] = project_hook_value
++
++        # FindPython cannot infer target headers from the host interpreter
++        # while cross-compiling. Pyodide supplies the target include directory
++        # explicitly so CMake keeps BUILD_PYTHON enabled and creates torch._C.
++        if pyodide_python_include := my_env.get("PYODIDE_PYTHON_INCLUDE_DIR"):
++            python_header = os.path.join(pyodide_python_include, "Python.h")
++            if not os.path.isfile(python_header):
++                raise RuntimeError(
++                    "PYODIDE_PYTHON_INCLUDE_DIR does not contain Python.h: "
++                    f"{pyodide_python_include}"
++                )
++            build_options["Python_INCLUDE_DIR"] = pyodide_python_include
++
+         use_numpy = not check_negative_env_flag("USE_NUMPY")
+         build_options["USE_NUMPY"] = use_numpy
+         if use_numpy:
+             try:
+                 import numpy
+ 
+-                build_options["Python_NumPy_INCLUDE_DIR"] = numpy.get_include()
++                numpy_include = numpy.get_include()
++                if pyodide_python_include:
++                    # PEP 517 gives the build environment a random /tmp path.
++                    # Keep that path out of compiler commands so ccache keys
++                    # remain reusable across CI runs.
++                    stable_numpy_include = (
++                        Path(self.build_dir) / "pyodide-numpy-include"
++                    )
++                    shutil.copytree(
++                        numpy_include, stable_numpy_include, dirs_exist_ok=True
++                    )
++                    numpy_include = str(stable_numpy_include.resolve())
++                build_options["Python_NumPy_INCLUDE_DIR"] = numpy_include
+             except ImportError:
+                 pass
+ 
+diff --git a/torch/CMakeLists.txt b/torch/CMakeLists.txt
+index 23aa88d..5c87b2e 100644
+--- a/torch/CMakeLists.txt
++++ b/torch/CMakeLists.txt
+@@ -27,7 +27,9 @@ else()
+ endif()
+ 
+ set(LIBSHM_SRCDIR ${TORCH_SRC_DIR}/lib/${LIBSHM_SUBDIR})
+-add_subdirectory(${LIBSHM_SRCDIR})
++if(NOT EMSCRIPTEN)
++  add_subdirectory(${LIBSHM_SRCDIR})
++endif()
+ 
+ # Generate files
+ set(TOOLS_PATH "${TORCH_ROOT}/tools")
+@@ -85,6 +87,9 @@ set(TORCH_PYTHON_LINK_LIBRARIES
+     shm
+     fmt::fmt-header-only
+     ATEN_CPU_FILES_GEN_LIB)
++if(EMSCRIPTEN)
++  list(REMOVE_ITEM TORCH_PYTHON_LINK_LIBRARIES shm)
++endif()
+ 
+ if(USE_ASAN AND TARGET Sanitizer::address)
+   list(APPEND TORCH_PYTHON_LINK_LIBRARIES Sanitizer::address)
+@@ -104,6 +109,10 @@ endif()
+ 
+ set(TORCH_PYTHON_COMPILE_DEFINITIONS)
+ 
++if(EMSCRIPTEN AND NOT BUILD_LAZY_TS_BACKEND)
++  list(APPEND TORCH_PYTHON_COMPILE_DEFINITIONS PYTORCH_WASM_NO_LAZY_TS_BACKEND=1)
++endif()
++
+ set(TORCH_PYTHON_COMPILE_OPTIONS)
+ 
+ set(TORCH_PYTHON_LINK_FLAGS "")
+@@ -295,7 +304,11 @@ if(USE_COREML_DELEGATE)
+ endif()
+ 
+ 
+-add_library(torch_python SHARED ${TORCH_PYTHON_SRCS})
++if(EMSCRIPTEN)
++  add_library(torch_python STATIC ${TORCH_PYTHON_SRCS})
++else()
++  add_library(torch_python SHARED ${TORCH_PYTHON_SRCS})
++endif()
+ torch_compile_options(torch_python)  # see cmake/public/utils.cmake
+ if(APPLE)
+   target_compile_options(torch_python PRIVATE
+@@ -447,7 +460,12 @@ install(TARGETS torch_python DESTINATION "${TORCH_INSTALL_LIB_DIR}")
+ # same code path.
+ if(BUILD_PYTHON AND NOT BUILD_LIBTORCH_WHL)
+   Python_add_library(_C MODULE WITH_SOABI "${TORCH_SRC_DIR}/csrc/stub.c")
+-  target_link_libraries(_C PRIVATE torch_python)
++  if(EMSCRIPTEN)
++    target_link_libraries(
++      _C PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,torch_python>)
++  else()
++    target_link_libraries(_C PRIVATE torch_python)
++  endif()
+   set_target_properties(_C PROPERTIES
+     LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/torch"
+     # libtorch_python.so is installed to lib/ relative to _C, so use
+@@ -494,7 +512,6 @@ add_custom_target(
+   COMMENT "Regenerating version file..."
+   WORKING_DIRECTORY ${TORCH_ROOT}
+ )
+-add_dependencies(torch_python gen_torch_version)
+ # version.py is gitignored (generated), so scikit-build-core won't include it
+ # via Python package collection. Install it explicitly via cmake instead.
+ install(FILES "${TORCH_SRC_DIR}/version.py" DESTINATION ".")
+diff --git a/torch/__init__.py b/torch/__init__.py
+index 629122a..71eb7ef 100644
+--- a/torch/__init__.py
++++ b/torch/__init__.py
+@@ -367,6 +367,9 @@ def _preload_cuda_deps(err: OSError | None = None) -> None:
+ 
+ # See Note [Global dependencies]
+ def _load_global_deps() -> None:
++    if sys.platform == "emscripten":
++        return
++
+     if platform.system() == "Windows":
+         return
+ 
+@@ -2177,6 +2180,8 @@ from torch.serialization import load, save
+ 
+ # Shared memory manager needs to know the exact location of manager executable
+ def _manager_path():
++    if sys.platform == "emscripten":
++        return b""
+     if platform.system() == "Windows":
+         return b""
+     path = get_file_path("torch", "bin", "torch_shm_manager")
+@@ -2741,6 +2746,9 @@ def compile(
+     import sysconfig
+ 
+     _C._log_api_usage_once("torch.compile")
++    # Avoid importing Dynamo and Inductor on the browser's eager-only path.
++    if sys.platform == "emscripten" and os.environ.get("TORCH_COMPILE_DISABLE") == "1":
++        return model if model is not None else (lambda fn: fn)
+     if sys.version_info >= (3, 15):
+         raise RuntimeError("torch.compile is not supported on Python 3.15+")
+     elif sysconfig.get_config_var("Py_GIL_DISABLED") == 1 and sys.version_info < (
+diff --git a/torch/csrc/Module.cpp b/torch/csrc/Module.cpp
+index 5bc69dd..addfe45 100644
+--- a/torch/csrc/Module.cpp
++++ b/torch/csrc/Module.cpp
+@@ -33,7 +33,9 @@
+ #include <c10/util/Logging.h>
+ #include <c10/util/irange.h>
+ #include <c10/util/thread_name.h>
++#ifndef __EMSCRIPTEN__
+ #include <libshm.h>
++#endif
+ #include <pybind11/pybind11.h>
+ #include <pybind11/stl.h>
+ #include <torch/csrc/THConcat.h>
+@@ -238,8 +240,10 @@ static PyObject* THPModule_initExtension(
+   torch::utils::initializeQSchemes();
+   torch::utils::initializeDtypes();
+   torch::tensors::initialize_python_bindings();
++#ifndef __EMSCRIPTEN__
+   std::string path = THPUtils_unpackString(shm_manager_path);
+   libshm_init(path.c_str());
++#endif
+ 
+   auto module = THPObjectPtr(PyImport_ImportModule("torch"));
+   if (!module)
+diff --git a/torch/csrc/StorageSharing.cpp b/torch/csrc/StorageSharing.cpp
+index f8fab0e..98f2270 100644
+--- a/torch/csrc/StorageSharing.cpp
++++ b/torch/csrc/StorageSharing.cpp
+@@ -32,6 +32,21 @@
+ #include <atomic>
+ #include <string>
+ 
++#ifdef __EMSCRIPTEN__
++at::DataPtr THManagedMapAllocator::makeDataPtr(
++    const char*, const char*, int, size_t) {
++  TORCH_CHECK(
++      false,
++      "file-system shared storage is unavailable in this WebAssembly build");
++  return {};
++}
++
++THManagedMapAllocator* THManagedMapAllocator::fromDataPtr(
++    const at::DataPtr&) {
++  return nullptr;
++}
++#endif
++
+ static PyObject* THPStorage_sharedDecref(PyObject* self, PyObject* noargs) {
+   HANDLE_TH_ERRORS
+   THPStorage_assertNotNull(self);
+diff --git a/torch/csrc/autograd/engine.cpp b/torch/csrc/autograd/engine.cpp
+index 2fd391e..c1f3254 100644
+--- a/torch/csrc/autograd/engine.cpp
++++ b/torch/csrc/autograd/engine.cpp
+@@ -58,13 +58,16 @@ static void forked_autograd_child() {
+ 
+ // Should be called before unsafe for forks (thread pool) calls
+ static void track_bad_autograd_forks() {
+-#if !defined(WIN32)
++#if !defined(WIN32) && !defined(PYTORCH_WASM_NO_THREADS)
+   static auto result [[maybe_unused]] =
+       pthread_atfork(nullptr, nullptr, forked_autograd_child);
+ #endif
+ }
+ 
+ inline bool should_run_in_cpu_ready_queue(c10::DeviceType device) {
++#ifdef __EMSCRIPTEN__
++  if (device == c10::DeviceType::PrivateUse1) return true;
++#endif
+   if (device == c10::kCPU || device == c10::kMeta || device == c10::kLazy) {
+     return true;
+   } else {
+@@ -1461,7 +1464,14 @@ c10::intrusive_ptr<at::ivalue::Future> Engine::execute_with_graph_task(
+     queue->push(
+         NodeTask(graph_task, std::move(graph_root), std::move(input_buffer)));
+ 
+-    if (current_depth >= max_recursion_depth_) {
++    const bool use_reentrant_thread_pool =
++#if defined(PYTORCH_WASM_NO_THREADS)
++        false;
++#else
++        current_depth >= max_recursion_depth_;
++#endif
++
++    if (use_reentrant_thread_pool) {
+       // See Note [Reentrant backwards]
+       // If reached the max depth, switch to a different thread
+       add_thread_pool_task(graph_task);
+diff --git a/torch/csrc/lazy/python/init.cpp b/torch/csrc/lazy/python/init.cpp
+index 07281f7..df2be4a 100644
+--- a/torch/csrc/lazy/python/init.cpp
++++ b/torch/csrc/lazy/python/init.cpp
+@@ -13,10 +13,11 @@
+ #include <torch/csrc/lazy/core/metrics.h>
+ #include <torch/csrc/lazy/core/trie.h>
+ #include <torch/csrc/lazy/python/python_util.h>
+-#if !(defined(FBCODE_CAFFE2) || defined(OVRSOURCE))
++#if !defined(PYTORCH_WASM_NO_LAZY_TS_BACKEND) && \
++    !(defined(FBCODE_CAFFE2) || defined(OVRSOURCE))
+ #include <torch/csrc/lazy/ts_backend/ts_backend_impl.h>
+ #include <torch/csrc/lazy/ts_backend/ts_lowering_context.h>
+-#endif // FBCODE_CAFFE2 || OVRSOURCE
++#endif
+ #include <string>
+ #include <utility>
+ #include <vector>
+@@ -210,11 +211,17 @@ void initLazyBindings(PyObject* module) {
+   });
+ 
+   lazy_ts_backend.def("_init", []() {
+-#if !(defined(FBCODE_CAFFE2) || defined(OVRSOURCE))
++#if defined(PYTORCH_WASM_NO_LAZY_TS_BACKEND)
++    TORCH_CHECK(
++        false,
++        "TorchScript backend is disabled in this WebAssembly build");
++#elif !(defined(FBCODE_CAFFE2) || defined(OVRSOURCE))
+     torch::lazy::InitTorchScriptBackend();
+ #else
+-      TORCH_CHECK(false, "TorchScript backend not yet supported in FBCODE/OVRSOURCE builds");
+-#endif // !(defined(FBCODE_CAFFE2) || defined(OVRSOURCE))
++    TORCH_CHECK(
++        false,
++        "TorchScript backend not yet supported in FBCODE/OVRSOURCE builds");
++#endif
+   });
+ 
+   /*
+@@ -225,7 +232,8 @@ void initLazyBindings(PyObject* module) {
+       "_get_tensors_ts_device_data_node",
+       [](const std::vector<at::Tensor>& tensors)
+           -> std::pair<std::vector<int64_t>, std::vector<at::IValue>> {
+-#if !(defined(FBCODE_CAFFE2) || defined(OVRSOURCE))
++#if !defined(PYTORCH_WASM_NO_LAZY_TS_BACKEND) && \
++    !(defined(FBCODE_CAFFE2) || defined(OVRSOURCE))
+         std::vector<const Node*> roots;
+         for (auto& tensor : tensors) {
+           auto xtensor = TryGetLtcTensor(tensor);
+@@ -269,10 +277,16 @@ void initLazyBindings(PyObject* module) {
+           }
+         }
+         return std::make_pair(tensor_ids, ivalues);
++#elif defined(PYTORCH_WASM_NO_LAZY_TS_BACKEND)
++        TORCH_CHECK(
++            false,
++            "TorchScript backend is disabled in this WebAssembly build");
++        return std::make_pair(
++            std::vector<int64_t>(), std::vector<at::IValue>());
+ #else
+         TORCH_CHECK(
+             false, "TorchScript backend not yet supported in FBCODE builds");
+-#endif // !(defined(FBCODE_CAFFE2) || defined(OVRSOURCE))
++#endif
+       });
+   // TODO(shunting) revisit this part for XLA
+   lazy_ts_backend.def(
+@@ -280,7 +294,8 @@ void initLazyBindings(PyObject* module) {
+       [](const std::string& hash_str,
+          const std::vector<at::IValue>& graph_inputs) {
+         std::vector<at::Tensor> result;
+-#if !(defined(FBCODE_CAFFE2) || defined(OVRSOURCE))
++#if !defined(PYTORCH_WASM_NO_LAZY_TS_BACKEND) && \
++    !(defined(FBCODE_CAFFE2) || defined(OVRSOURCE))
+         TORCH_CHECK(hash_str.size() == sizeof(hash_t));
+         hash_t hash = *(hash_t*)(hash_str.c_str());
+         auto cachedComputation =
+@@ -302,13 +317,18 @@ void initLazyBindings(PyObject* module) {
+           result.push_back(elem.toTensor());
+         }
+         return result;
++#elif defined(PYTORCH_WASM_NO_LAZY_TS_BACKEND)
++        TORCH_CHECK(
++            false,
++            "TorchScript backend is disabled in this WebAssembly build");
+ #else
+         TORCH_CHECK(
+             false, "TorchScript backend not yet supported in FBCODE builds");
+-#endif // !(defined(FBCODE_CAFFE2) || defined(OVRSOURCE))
++#endif
+       });
+   lazy_ts_backend.def("_get_latest_computation_graph", []() -> std::string {
+-#if !(defined(FBCODE_CAFFE2) || defined(OVRSOURCE))
++#if !defined(PYTORCH_WASM_NO_LAZY_TS_BACKEND) && \
++    !(defined(FBCODE_CAFFE2) || defined(OVRSOURCE))
+     auto computation = LazyGraphExecutor::Get()
+                            ->GetComputationCache()
+                            ->GetLatest()
+@@ -316,10 +336,14 @@ void initLazyBindings(PyObject* module) {
+     auto ts_computation = dynamic_cast<TSComputation*>(computation.get());
+     TORCH_CHECK(ts_computation, "Found non-TSComputation in cache");
+     return ts_computation->graph()->toString();
++#elif defined(PYTORCH_WASM_NO_LAZY_TS_BACKEND)
++    TORCH_CHECK(
++        false,
++        "TorchScript backend is disabled in this WebAssembly build");
+ #else
+     TORCH_CHECK(
+         false, "TorchScript backend not yet supported in FBCODE builds");
+-#endif // !(defined(FBCODE_CAFFE2) || defined(OVRSOURCE))
++#endif
+   });
+ 
+   // GetPythonFramesFunction() has not ever worked with
+diff --git a/torch/multiprocessing/__init__.py b/torch/multiprocessing/__init__.py
+index 25da015..e0bb285 100644
+--- a/torch/multiprocessing/__init__.py
++++ b/torch/multiprocessing/__init__.py
+@@ -107,15 +107,9 @@ init_reductions()
+ # Leak ResourceTracker at exit for Python-3.12 on MacOS
+ # See https://github.com/pytorch/pytorch/issues/153050 and
+ # https://github.com/python/cpython/issues/88887 for more details
+-from multiprocessing.resource_tracker import ResourceTracker as _RT
+-
+-
+-if (
+-    sys.platform == "darwin"
+-    and sys.version_info >= (3, 12, 2)
+-    and hasattr(_RT, "__del__")
+-):
++if sys.platform == "darwin" and sys.version_info >= (3, 12, 2):
+     import atexit
++    from multiprocessing.resource_tracker import ResourceTracker as _RT
+ 
+     def _leak_RT_at_exit():
+         def _noop(x):
+@@ -123,4 +117,5 @@ if (
+ 
+         _RT.__del__ = _noop  # type: ignore[attr-defined]
+ 
+-    atexit.register(_leak_RT_at_exit)
++    if hasattr(_RT, "__del__"):
++        atexit.register(_leak_RT_at_exit)

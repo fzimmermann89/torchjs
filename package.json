@@ -1,0 +1,27 @@
+{
+  "name": "torchjs",
+  "version": "1.0.0",
+  "scripts": {
+    "build": "bash tools/build.sh",
+    "start": "python3 -m http.server 8080 --bind 127.0.0.1 --directory public",
+    "test": "node tests/run.mjs ?cpu",
+    "test:gpu": "node tests/run.mjs ?gpu",
+    "test:mr2": "node tests/run.mjs ?cpu --pytest",
+    "test:mr2:gpu": "node tests/run.mjs ?gpu --pytest",
+    "bundle": "python3 tools/build.py",
+    "test:native": "node tests/run.mjs ?native --script tests/check_native_backend.py",
+    "build:kernels": "node kernels/backend/cpu/build.ts",
+    "test:torch": "node tests/run.mjs ?cpu --torch",
+    "test:torch:gpu": "node tests/run.mjs ?gpu --torch --device webgpu"
+  },
+  "type": "module",
+  "dependencies": {
+    "playwright-core": "1.66.1",
+    "pyodide": "314.0.2"
+  },
+  "private": true,
+  "devDependencies": {
+    "assemblyscript": "0.28.21",
+    "esbuild": "0.28.2"
+  }
+}

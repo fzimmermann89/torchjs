@@ -1,0 +1,92 @@
+--- a/aten/src/ATen/native/ReduceOps.cpp
++++ b/aten/src/ATen/native/ReduceOps.cpp
+@@ -1,5 +1,8 @@
+ #define TORCH_ASSERT_ONLY_METHOD_OPERATORS
+ #include <ATen/native/ReduceOps.h>
++#ifdef __EMSCRIPTEN__
++#include <wasm_simd128.h>
++#endif
+ 
+ #include <ATen/core/Tensor.h>
+ #include <ATen/AccumulateType.h>
+@@ -1232,12 +1235,70 @@
+   return true;
+ }
+ 
++#ifdef __EMSCRIPTEN__
++// Reduce a short final axis directly, including overlapping windows from
++// unfold. Each contiguous run shares the same stride between successive
++// samples.
++__attribute__((target("simd128"))) static bool wasm_short_reduce(
++    const Tensor& x, OptionalIntArrayRef dims, const Tensor& out, bool mean) {
++  if (!dims || dims->size() != 1 || x.dim() == 0 ||
++      (dims->front() != -1 && dims->front() != x.dim() - 1) ||
++      !x.device().is_cpu() || x.layout() != kStrided ||
++      (x.scalar_type() != kFloat && x.scalar_type() != kComplexFloat) ||
++      out.scalar_type() != x.scalar_type() || !out.is_contiguous() ||
++      x.is_conj() || x.is_neg() || out.is_conj() || out.is_neg() ||
++      out.numel() < 256 || x.size(-1) < 1 || x.size(-1) > 16 ||
++      x.is_alias_of(out))
++    return false;
++
++  const int lanes = x.is_complex() ? 2 : 1;
++  const int width = x.size(-1);
++  const int step = width == 1 ? 0 : x.stride(-1) * lanes;
++  int block = lanes;
++  int d = x.dim() - 2;
++  for (; d >= 0; --d) {
++    if (x.size(d) > 1 && x.stride(d) * lanes != block) break;
++    block *= x.size(d);
++  }
++  const int row = d < 0 ? block : x.stride(d) * lanes;
++  int64_t outer = row;
++  for (; d >= 0; --d) {
++    if (x.size(d) > 1 && x.stride(d) * lanes != outer) return false;
++    outer *= x.size(d);
++  }
++  const auto* src = static_cast<const float*>(x.const_data_ptr());
++  auto* dst = static_cast<float*>(out.mutable_data_ptr());
++  const int rows = out.numel() * lanes / block;
++  const auto divisor = wasm_f32x4_splat(width);
++  for (int r = 0; r < rows; ++r) {
++    auto* in = src + r * row;
++    int j = 0;
++    for (; j + 4 <= block; j += 4) {
++      auto sum = wasm_v128_load(in + j);
++      for (int k = 1; k < width; ++k)
++        sum = wasm_f32x4_add(sum, wasm_v128_load(in + j + k * step));
++      wasm_v128_store(dst + j, mean ? wasm_f32x4_div(sum, divisor) : sum);
++    }
++    for (; j < block; ++j) {
++      float sum = in[j];
++      for (int k = 1; k < width; ++k) sum += in[j + k * step];
++      dst[j] = mean ? sum / width : sum;
++    }
++    dst += block;
++  }
++  return true;
++}
++#endif
++
+ TORCH_IMPL_FUNC(sum_out)
+ (const Tensor& self,
+  OptionalIntArrayRef opt_dim,
+  bool keepdim,
+  std::optional<ScalarType> opt_dtype,
+  const Tensor& result) {
++#ifdef __EMSCRIPTEN__
++  if (wasm_short_reduce(self, opt_dim, result, false)) return;
++#endif
+   auto iter = meta::make_reduction_from_out_ty(self, result, opt_dim, keepdim, result.scalar_type());
+   if (iter.numel() == 0) {
+     result.zero_();
+@@ -1381,6 +1442,9 @@
+  bool keepdim,
+  std::optional<ScalarType> opt_dtype,
+  const Tensor& result) {
++#ifdef __EMSCRIPTEN__
++  if (wasm_short_reduce(self, opt_dim, result, true)) return;
++#endif
+   ScalarType dtype = result.scalar_type();
+   // TODO: the TensorIterator reduction implementation of mean
+   // (mean_kernel_impl()) is unvectorized and leads to very poor performance
